@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import xml.dom.minidom
 import zipfile
 
@@ -20,11 +21,12 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 sys.path.insert(0, HERE)
 
 import build_data  # noqa: E402
+import fetch_filings  # noqa: E402
 import inflate64  # noqa: E402
 import irszip  # noqa: E402
 import render  # noqa: E402
 import sources  # noqa: E402
-from common import safe_business_name, safe_title  # noqa: E402
+from common import Unavailable, safe_business_name, safe_title  # noqa: E402
 from fixtures import PEOPLE, ez_xml, return_xml  # noqa: E402
 from parse990 import parse  # noqa: E402
 
@@ -169,6 +171,159 @@ class IrsZipTest(unittest.TestCase):
             self.assertEqual(parse(irszip.read_member("mem://zip", cd["2026_public.xml"]))["ein"], "123456789")
         finally:
             irszip._range, irszip.zip_size = orig_range, orig_size
+
+
+class SkippedZipTest(unittest.TestCase):
+    """fetch_filings.main() over two fake IRS batches, 01A and 02A, one filing each."""
+    BASE = "https://irs.test/2025/"
+
+    class InlinePool:
+        def __init__(self, workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def imap_unordered(self, fn, items, chunksize=1):
+            return map(fn, items)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.zips = {}
+        for n in ("01A", "02A"):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"{n}_public.xml", return_xml())
+            self.zips[f"{self.BASE}2025_TEOS_XML_{n}.zip"] = buf.getvalue()
+        self.gone = set()      # answers HEAD, then 404s on GET: what the IRS did on 2026-12-21
+        self.gone_head = set()  # 404s on both
+        self.need("01A", "02A")
+        with open(self.path("sources.json"), "w") as f:
+            json.dump(self.FP, f)
+
+    FP = {"gt": {}, "irs": {"2025": "x"}, "bmf": {}, "code": "c"}
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def need(self, *oids):
+        with open(self.path("needed.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["object_id", "ein", "ty", "source", "ref", "size"])
+            for n in oids:
+                w.writerow([n, "123456789", "2024", "irs", f"{self.BASE}|2025_TEOS_XML_{n}", ""])
+
+    def zip_size(self, url):
+        if url not in self.zips or url in self.gone_head:
+            raise Unavailable(f"HEAD {url}: 404", 404)
+        return len(self.zips[url]), ""
+
+    def get_range(self, url, start, end):
+        if url in self.gone | self.gone_head:
+            raise Unavailable(f"GET {url}: 404", 404)
+        return self.zips[url][start:end + 1]
+
+    def run_fetch(self):
+        """Returns (cached object ids, fetch stats, log)."""
+        log = io.StringIO()
+        P = unittest.mock.patch
+        with P.multiple(fetch_filings, WORK=self.dir, CACHE=self.path("filings.jsonl.gz"),
+                        PART=self.path("part.gz"), KEEP_XML=False, XML_CACHE=self.path("xml")), \
+                P.object(fetch_filings.mp, "Pool", self.InlinePool), \
+                P.multiple(irszip, zip_size=self.zip_size, _range=self.get_range), \
+                P.object(sys, "argv", ["fetch_filings.py"]), P.object(sys, "stderr", log):
+            fetch_filings.main()
+        with open(self.path("fetch_stats.json")) as f:
+            stats = json.load(f)
+        return set(fetch_filings.load_cache([self.path("filings.jsonl.gz")])), stats, log.getvalue()
+
+    def check_changed(self):
+        """What the next weekly run's `sources.py check` says when no source has moved."""
+        shutil.copy(self.path("sources.json"), self.path("prev.json"))
+        out = io.StringIO()
+        P = unittest.mock.patch
+        with P.object(sources, "WORK", self.dir), P.object(sources, "fingerprint", lambda: dict(self.FP)), \
+                P.object(sys, "stdout", out), P.object(sys, "stderr", io.StringIO()):
+            sources.check(self.path("prev.json"))
+        return "changed=true" in out.getvalue()
+
+    def test_one_missing_zip_is_skipped_then_retried(self):
+        url = self.BASE + "2025_TEOS_XML_01A.zip"
+        for where in ("gone", "gone_head"):
+            with self.subTest(where):
+                self.setUp()
+                setattr(self, where, {url})
+                cached, stats, log = self.run_fetch()
+                self.assertEqual(cached, {"02A"})
+                self.assertRegex(log, r"(WARNING: |::warning::)skipping " + re.escape(url))
+                self.assertEqual((stats["deferred"], stats["failed_share"]), (1, 0.0))  # the guard won't trip
+                self.assertTrue(self.check_changed())
+                setattr(self, where, set())
+                cached, stats, log = self.run_fetch()
+                self.assertEqual(cached, {"01A", "02A"})
+                self.assertEqual((stats["cached"], stats["fetched"]), (1, 1))
+                self.assertFalse(self.check_changed())
+
+    def test_only_new_zip_missing_while_older_ones_answer(self):
+        self.need("01A")
+        self.run_fetch()
+        self.need("01A", "02A")
+        self.gone = {self.BASE + "2025_TEOS_XML_02A.zip"}
+        cached, stats, _ = self.run_fetch()
+        self.assertEqual((cached, stats["deferred"]), ({"01A"}, 1))
+
+    def test_zip_lost_after_its_directory_was_read(self):
+        url, real = self.BASE + "2025_TEOS_XML_01A.zip", irszip.read_member
+
+        def read_member(u, entry):
+            if u == url:
+                raise Unavailable(f"GET {u}: 404", 404)
+            return real(u, entry)
+        with unittest.mock.patch.object(irszip, "read_member", read_member):
+            cached, stats, log = self.run_fetch()
+        self.assertEqual((cached, stats["deferred"], stats["failed_share"]), ({"02A"}, 1, 0.0))
+        self.assertTrue(self.check_changed())
+
+    def test_missing_split_zip_is_retried(self):
+        # The index calls every filing of a split batch "05A"; nothing names 05B.zip.
+        self.zips[self.BASE + "2025_TEOS_XML_01B.zip"] = self.zips.pop(self.BASE + "2025_TEOS_XML_02A.zip")
+        self.need("01A", "02A")
+        text = read(self.path("needed.csv")).replace("XML_02A", "XML_01A")
+        with open(self.path("needed.csv"), "w") as f:
+            f.write(text)
+        self.gone_head = {self.BASE + "2025_TEOS_XML_01B.zip"}
+        cached, stats, _ = self.run_fetch()
+        self.assertEqual((cached, stats["deferred"], stats["failed_share"]), ({"01A"}, 1, 0.0))
+        self.assertTrue(self.check_changed())
+        self.gone_head = set()
+        self.assertEqual(self.run_fetch()[0], {"01A", "02A"})
+
+    def test_named_zip_is_listed_even_if_an_earlier_letter_is_missing(self):
+        have = {"x11C.zip"}
+
+        def zip_size(url):
+            if url not in have:
+                raise Unavailable(url, 404)
+        with unittest.mock.patch.object(irszip, "zip_size", zip_size):
+            self.assertEqual(irszip.batch_zip_urls("", "x11C"), ["x11C.zip"])
+            self.assertEqual(irszip.batch_zip_urls("", "x11B"), ["x11B.zip", "x11C.zip"])
+
+    def test_no_zip_at_all_fails(self):
+        for where in ("gone", "gone_head"):
+            with self.subTest(where):
+                self.setUp()
+                setattr(self, where, set(self.zips))
+                with self.assertRaisesRegex(RuntimeError, "no IRS zip"):
+                    self.run_fetch()
+
+    def test_corrupt_zip_fails(self):
+        self.zips[self.BASE + "2025_TEOS_XML_01A.zip"] = b"not a zip" * 100
+        with self.assertRaisesRegex(RuntimeError, "end-of-central-directory"):
+            self.run_fetch()
 
 
 class _Bits:

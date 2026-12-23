@@ -12,9 +12,10 @@ across 05A.zip and 05B.zip, so callers look up a filename in every sibling zip.
 
 import struct
 import zlib
+from http.client import HTTPException
 
 import inflate64
-from common import http
+from common import Unavailable, http
 
 EOCD_SIG = b"PK\x05\x06"
 EOCD64_LOC_SIG = b"PK\x06\x07"
@@ -27,7 +28,10 @@ def _range(url, start, end):
     with http(url, headers={"Range": f"bytes={start}-{end}"}, timeout=180) as r:
         if r.status != 206:
             raise RuntimeError(f"{url}: range request answered {r.status}")
-        return r.read()
+        try:
+            return r.read()
+        except (OSError, HTTPException) as e:
+            raise Unavailable(f"GET {url}: {e!r}") from e
 
 
 def zip_size(url):
@@ -105,15 +109,25 @@ def read_member(url, entry):
 
 
 def batch_zip_urls(base, batch_id):
-    """Every existing zip for a batch id: 2026_TEOS_XML_05A -> [..05A.zip, ..05B.zip] (probed)."""
+    """The zips to read for a batch id: 2026_TEOS_XML_05A -> [..05A.zip, ..05B.zip].
+
+    Sibling letters are probed and a 404 after the named one ends the list. The zip the index names, and a sibling
+    that fails in any other way, are listed even when they can't be reached, so that reading
+    them raises Unavailable instead of their filings looking absent."""
     stem = batch_id[:-1] if batch_id[-1:].isalpha() else batch_id
     urls = []
     for letter in "ABCDEFGH":
         url = f"{base}{stem}{letter}.zip"
         try:
             zip_size(url)
-        except RuntimeError:
-            if letter == "A" and batch_id[-1:].isalpha():
+        except Unavailable as e:
+            if url == f"{base}{batch_id}.zip":
+                urls.append(url)
+                continue
+            if e.code not in (403, 404):
+                urls.append(url)
+                break
+            if batch_id[-1:].isalpha() and letter < batch_id[-1]:
                 continue
             break
         urls.append(url)

@@ -10,8 +10,11 @@ both into filings.jsonl.gz holding exactly the needed filings.
 
 Data-lake filings come from S3 one file at a time. Filings that are only in the IRS
 monthly batches are read out of the IRS zips with HTTP range requests (irszip.py), with
-fewer workers to stay polite to apps.irs.gov. With CIM_XML_CACHE=1 (the default outside
-GitHub Actions) the raw XML is also kept gzipped under data/raw/xml/ for re-parsing.
+fewer workers to stay polite to apps.irs.gov. An IRS zip that can't be downloaded is skipped
+with a warning: its filings stay out of the cache, and "irs_retry" in data/work/sources.json
+makes the next `sources.py check` report a change, so the next run tries it again.
+With CIM_XML_CACHE=1 (the default outside GitHub Actions) the raw XML is also kept gzipped
+under data/raw/xml/ for re-parsing.
 """
 
 import argparse
@@ -26,7 +29,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import irszip  # noqa: E402
-from common import RAW, WORK, ensure_dir, http, open_text, write_json  # noqa: E402
+from common import RAW, WORK, Unavailable, ensure_dir, http, open_text, write_json  # noqa: E402
 from parse990 import PARSER_VERSION, parse  # noqa: E402
 
 CACHE = os.path.join(WORK, "filings.jsonl.gz")
@@ -91,7 +94,8 @@ def work(item):
     try:
         data = get_xml(item)
     except Exception as e:  # noqa: BLE001
-        return item["object_id"], None, f"fetch: {e}"[:300]
+        kind = "unavailable" if item["source"] == "irs" and isinstance(e, Unavailable) else "fetch"
+        return item["object_id"], None, f"{kind}: {e}"[:300]
     try:
         rec = parse(data)
     except Exception as e:  # noqa: BLE001
@@ -101,26 +105,74 @@ def work(item):
     return item["object_id"], rec, ""
 
 
-def locate_irs(items):
-    """Attach (zip_url, entry) to IRS-only items using each batch's central directories."""
+def locate_irs(items, needed):
+    """Attach (zip_url, entry) to IRS-only items using each batch's central directories.
+
+    Returns (located, missing, deferred, skipped). Deferred items are the ones a zip that can't
+    be downloaded right now must hold: either a zip of their batch failed, or its zips read
+    fine without them (the index doesn't name split zips such as 05B, so a missing one looks
+    like that). Skipped lists those zips or batches. Missing items belong to a batch whose
+    member names aren't what we expect. A zip that downloads but is corrupt raises."""
     by_batch = defaultdict(list)
     for it in items:
         base, batch = it["ref"].split("|")
         by_batch[(base, batch)].append(it)
-    missing = []
+    missing, deferred, skipped, n_read = [], [], [], 0
     for (base, batch), its in sorted(by_batch.items()):
-        members = {}
+        members, n_skipped = {}, len(skipped)
         for url in irszip.batch_zip_urls(base, batch):
-            for name, entry in irszip.central_directory(url).items():
+            try:
+                directory = irszip.central_directory(url)
+            except Unavailable as e:
+                warn(f"skipping {url}, will retry next run ({e})")
+                skipped.append(url)
+                continue
+            n_read += 1
+            for name, entry in directory.items():
                 members[name] = (url, entry)
+        absent = [it for it in its if it["object_id"] + "_public.xml" not in members]
+        if absent and len(skipped) == n_skipped and any(n.endswith("_public.xml") for n in members):
+            warn(f"{len(absent)} filings are in none of the {batch} zips (is a split zip missing?), will retry next run")
+            skipped.append(base + batch)
+        (deferred if len(skipped) > n_skipped else missing).extend(absent)
         for it in its:
             hit = members.get(it["object_id"] + "_public.xml")
             if hit:
                 it["zip_url"], it["entry"] = hit
-            else:
-                missing.append(it)
-        print(f"  IRS batch {batch}: {len(its)} needed, {len(its) - sum(1 for m in missing if m in its)} located", file=sys.stderr)
-    return [it for it in items if "zip_url" in it], missing
+        print(f"  IRS batch {batch}: {len(its)} needed, {len(its) - len(absent)} located", file=sys.stderr)
+    if skipped and not n_read:
+        require_other_zip(needed, set(by_batch))
+    return [it for it in items if "zip_url" in it], missing, deferred, skipped
+
+
+def require_other_zip(needed, tried):
+    """Every zip this run needed is unavailable. That's fine if it was only the odd new one;
+    raise unless a zip of some other batch can be read."""
+    others = {tuple(it["ref"].split("|")) for it in needed if it["source"] == "irs"} - tried
+    for base, batch in sorted(others, reverse=True):
+        try:
+            irszip.central_directory(f"{base}{batch}.zip")
+            return
+        except Unavailable as e:
+            print(f"  {e}", file=sys.stderr)
+    raise RuntimeError("no IRS zip can be downloaded")
+
+
+def warn(msg):
+    """Log a warning; on GitHub Actions it also shows on the run's summary page."""
+    print(("::warning::" if os.environ.get("GITHUB_ACTIONS") else "WARNING: ") + msg, file=sys.stderr)
+
+
+def mark_retry(zips):
+    """Note skipped zips in the fingerprint published with the release. A fresh fingerprint
+    never has this key, so the next check reports changed=true even if no source moved."""
+    path = os.path.join(WORK, "sources.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            fp = json.load(f)
+        fp["irs_retry"] = zips
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(fp, f, indent=1, sort_keys=True)
 
 
 def run_pool(items, workers, cache, part, stats, errors, label):
@@ -136,6 +188,9 @@ def run_pool(items, workers, cache, part, stats, errors, label):
                 cache[oid] = row
                 out.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
                 stats["fetched"] += 1
+            elif err.startswith("unavailable:"):
+                stats["deferred"] += 1
+                errors.append({"oid": oid, "err": err})
             else:
                 stats["failed"] += 1
                 errors.append({"oid": oid, "err": err})
@@ -171,11 +226,24 @@ def main():
     irs_items = [it for it in todo if it["source"] == "irs"]
     run_pool(gt_items, a.workers, cache, PART, stats, errors, "data lake")
     if irs_items:
-        located, missing = locate_irs(irs_items)
+        located, missing, deferred, skipped = locate_irs(irs_items, needed)
+        for it in deferred:
+            stats["deferred"] += 1
+            errors.append({"oid": it["object_id"], "err": "unavailable: IRS zip not downloadable"})
         for it in missing:
             stats["failed"] += 1
             errors.append({"oid": it["object_id"], "err": "not found in the IRS batch zips"})
         run_pool(located, a.irs_workers, cache, PART, stats, errors, "IRS batches")
+        # A zip can also disappear between reading its directory and reading its filings.
+        lost = {e["oid"] for e in errors if e["err"].startswith("unavailable:")}
+        late = sorted({it["zip_url"] for it in located if it["object_id"] in lost})
+        if late and all(it["object_id"] in lost for it in located):
+            require_other_zip(needed, {tuple(it["ref"].split("|")) for it in irs_items})
+        for url in late:
+            warn(f"{url} stopped answering, will retry the filings it still owes next run")
+        if skipped or late:
+            warn(f"{stats['deferred']} filings deferred to the next run")
+            mark_retry(sorted({*skipped, *late}))
 
     # Compact: exactly the needed filings, in a stable order.
     want = {it["object_id"] for it in needed}

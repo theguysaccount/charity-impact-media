@@ -45,6 +45,14 @@ def ensure_dir(path):
     return path
 
 
+class Unavailable(RuntimeError):
+    """A URL that could not be fetched. `code` is the HTTP status, or None for a network error."""
+
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
 def http(url, method="GET", headers=None, retries=4, timeout=120):
     """urlopen with retries and backoff. Returns the response object."""
     last = None
@@ -59,7 +67,7 @@ def http(url, method="GET", headers=None, retries=4, timeout=120):
         except Exception as e:  # noqa: BLE001
             last = e
         time.sleep(2 * (i + 1))
-    raise RuntimeError(f"{method} {url}: {last}")
+    raise Unavailable(f"{method} {url}: {last}", getattr(last, "code", None))
 
 
 def fetch_to(url, dest):
